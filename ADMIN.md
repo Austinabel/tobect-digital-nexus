@@ -106,6 +106,8 @@ Everything below is done in the admin, and the dashboard checklist tracks it:
 ### 2.5 Card payments (optional)
 Add `PAYSTACK_SECRET_KEY` to the server’s environment (use a `sk_test_…` key first). Checkout then offers card payment; customers return to `/checkout/paystack/callback`, where the payment is verified with Paystack (amount, currency and status) before the order is marked paid. Without the key, checkout offers “pay on confirmation” only.
 
+In Paystack → **Settings → API Keys & Webhooks**, set the **Webhook URL** to `https://www.tobecat.com/api/paystack/webhook`. Paystack then confirms payments directly, so an order is marked paid even if the customer closes the tab before returning to the site. The webhook checks Paystack’s signature and re-verifies every payment the same way.
+
 ### 2.6 Product scanning (optional)
 Add `ANTHROPIC_API_KEY` (from the Anthropic Console) to the server's environment. On **Products → Add product**, staff can then tap **Scan product with camera**:
 1. the photos are saved to the product;
