@@ -178,12 +178,25 @@ export const PRODUCT_TYPES: Record<string, ProductType> = {
       warranty,
     ],
   },
+  "charge-controller": {
+    id: "charge-controller",
+    label: "Charge controller details",
+    fields: [
+      { key: "controllerType", label: "Type", kind: "choice", options: ["MPPT", "PWM"], filter: true, chip: 0 },
+      { key: "current", label: "Charge current (A)", kind: "number", unit: "A", quick: [20, 30, 40, 60, 80, 100], filter: true, chip: 1 },
+      { key: "batteryVoltage", label: "Battery voltage", kind: "choice", options: ["12 V", "12/24 V", "12/24/48 V", "48 V"], filter: true, chip: 2 },
+      { key: "maxPv", label: "Max solar input voltage (Voc)", kind: "number", unit: "V", quick: [100, 150, 250, 450] },
+      condition,
+      warranty,
+    ],
+  },
   general: { id: "general", label: "Other details", fields: [condition, warranty] },
 };
 
 /** Keyword → product type, checked against the category's web address. Order matters. */
 const MATCHERS: [RegExp, string][] = [
   [/generator|power-?station|power-?system|power-?bank|\bups\b|set-?ups?|solar-?systems?/, "power-system"],
+  [/controller/, "charge-controller"],
   [/batter/, "battery"],
   [/inverter/, "inverter"],
   [/panel|\bpv\b|module/, "solar-panel"],

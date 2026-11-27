@@ -170,6 +170,7 @@ const TITLE_TYPES: [RegExp, string][] = [
   [/freezer|fridge|refrigerator|ice (block )?maker/, "freezer"],
   [/\bpump\b/, "pump"],
   [/\bfans?\b/, "fan"],
+  [/charge ?controll?er|\bmppt controll?er|\bpwm\b|solar controll?er/, "charge-controller"],
   [/inverter batter/, "battery"],
   [/inverter/, "inverter"],
   [/batter|lifepo4/, "battery"],
@@ -205,6 +206,9 @@ const UNIT_WORDS: Record<string, string> = {
   L: "l|ltrs?|litres?|liters?",
   in: "inch|inches",
   cycles: "cycles",
+  A: "a|amps?",
+  "mm²": "mm2|mm²|mm|sq ?mm",
+  m: "m|metres?|meters?",
 };
 
 /** Every distinct number written with this unit in the text, e.g. "48V" or "51.2 V" → [48, 51.2]. */

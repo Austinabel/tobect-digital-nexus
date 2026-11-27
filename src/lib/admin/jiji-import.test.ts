@@ -188,3 +188,23 @@ test("cable and protection adverts are read as accessories", async () => {
   assert.equal(productTypeFromTitle("Felicity 5kva Inverter With Surge Protection", "power-equipments"), "inverter");
   assert.equal(productTypeFromTitle("Solar Generator With Cables", "power-equipments"), "power-system");
 });
+
+test("charge controller adverts are read as charge controllers, not inverters", async () => {
+  const { productTypeFromTitle, detailsFromTitle } = await import("./jiji-import");
+  for (const t of ["60A MPPT Charge Controller 12/24/48V", "Solar Charge Controller 30A PWM", "Felicity MPPT Controller 80A"])
+    assert.equal(productTypeFromTitle(t, "power-equipments"), "charge-controller", t);
+  assert.equal(productTypeFromTitle("Felicity Solar 10kVA 48V Hybrid Inverter With 120A MPPT", "power-equipments"), "inverter");
+  const d = detailsFromTitle("charge-controller", "60A MPPT Charge Controller");
+  assert.equal(d.attr_current, "60");
+  assert.equal(d.attr_controllerType, "MPPT");
+});
+
+test("cable sizes, lengths and amps are read from titles", async () => {
+  const { detailsFromTitle } = await import("./jiji-import");
+  const c = detailsFromTitle("accessory", "6mm DC Solar Cable 100 Metres");
+  assert.equal(c.attr_cableSize, "6");
+  assert.equal(c.attr_length, "100");
+  assert.equal(detailsFromTitle("accessory", "63A 4P Changeover Switch").attr_current, "63");
+  // "100Ah" is a battery capacity, never 100 A
+  assert.equal(detailsFromTitle("accessory", "Cable for 100Ah battery").attr_current, undefined);
+});

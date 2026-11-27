@@ -68,3 +68,9 @@ test("cable & accessory categories get the accessory fields; other categories ar
   assert.equal(productTypeFor("solar-panels").id, "solar-panel");
   assert.equal(productTypeFor("small-appliances").id, "general");
 });
+
+test("charge controller categories get their own fields, ahead of inverter/battery words", () => {
+  assert.equal(productTypeFor("charge-controllers").id, "charge-controller");
+  assert.equal(productTypeFor("mppt", "charge-controllers").id, "charge-controller");
+  assert.equal(productTypeFor("inverters").id, "inverter");
+});
