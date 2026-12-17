@@ -13,6 +13,7 @@ import { fetchRemoteImage } from "@/lib/admin/remote-image";
 import { storeImage } from "@/lib/admin/media-store";
 import { fileNameFromUrl } from "@/lib/admin/url-safety";
 import { existingProducts } from "../data";
+import { classifyJijiLink } from "@/lib/admin/jiji-import";
 
 const MAX_FILE_BYTES = 3 * 1024 * 1024;
 const MAX_BATCH = 25;
@@ -91,7 +92,7 @@ export interface BatchResult {
  * against the live shop, unique web address — then its image links are
  * downloaded into the media library.
  */
-export async function importBatch(batch: { line: number; fields: Record<string, string>; imageUrls: string[] }[], opts: { includePossible: boolean }): Promise<BatchResult[]> {
+export async function importBatch(batch: { line: number; fields: Record<string, string>; imageUrls: string[]; jijiUrl?: string }[], opts: { includePossible: boolean }): Promise<BatchResult[]> {
   const actor = await requirePermission("products.manage");
   const mayAddImages = can(actor, "media.manage");
   const admin = supabaseAdmin();
@@ -127,7 +128,8 @@ export async function importBatch(batch: { line: number; fields: Record<string, 
     const { imageIds: _none, ...row } = value;
     void _none;
     const now = new Date().toISOString();
-    const { error } = await admin.from("products").insert({ ...row, is_sample: false, created_by: actor.userId, updated_by: actor.userId, added_at: now, updated_at: now });
+    const jiji = item.jijiUrl ? classifyJijiLink(String(item.jijiUrl)) : null;
+    const { error } = await admin.from("products").insert({ ...row, jiji_url: jiji?.kind === "listing" ? jiji.url : null, is_sample: false, created_by: actor.userId, updated_by: actor.userId, added_at: now, updated_at: now });
     if (error) {
       results.push({ line, name, status: "failed", message: error.message.includes("_key") ? "A product with the same barcode, SKU or brand + model already exists." : `Couldn't save (${error.message}).`, imageNotes: [] });
       continue;

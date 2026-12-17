@@ -48,6 +48,8 @@
     "src/lib/admin/product-import.ts",
     "src/lib/admin/product-import.test.ts",
     "src/lib/admin/jiji-import.ts",
-    "src/lib/admin/jiji-import.test.ts"
+    "src/lib/admin/jiji-import.test.ts",
+    "src/lib/admin/jiji-refresh.ts",
+    "src/lib/admin/jiji-refresh.test.ts"
   ]
 }

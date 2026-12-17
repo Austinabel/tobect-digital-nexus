@@ -8,7 +8,7 @@ import { formatNaira } from "@/lib/data/products";
 import { detailsFromTitle, jijiLinksIn } from "@/lib/admin/jiji-import";
 import { PRODUCT_TYPES, productTypeFor } from "@/lib/shop/product-fields";
 import { importBatch, type BatchResult } from "../actions";
-import { readJijiListings, readJijiSellerPage, type JijiRow } from "./actions";
+import { applyJijiUpdates, readJijiListings, readJijiSellerPage, type JijiRow, type JijiUpdateRequest, type JijiUpdateResult } from "./actions";
 
 type Category = { slug: string; name: string; parent: string | null };
 
@@ -20,6 +20,10 @@ interface Item extends JijiRow {
   priceText: string;
   /** another listing in this import has the same title */
   repeatOf?: string;
+  /** a possible duplicate the staff confirmed is the same product → refresh it instead */
+  sameProduct?: boolean;
+  /** which Jiji changes to apply to the shop product */
+  apply: { price: boolean; description: boolean; brand: boolean; details: boolean };
 }
 
 const READ_BATCH = 5;
@@ -31,6 +35,8 @@ const BADGE: Record<string, { label: string; cls: string }> = {
   "needs-category": { label: "Choose a category", cls: "bg-gold/25 text-ink" },
   "needs-price": { label: "Add a price", cls: "bg-gold/25 text-ink" },
   "possible-duplicate": { label: "Possibly in shop", cls: "bg-gold/25 text-ink" },
+  update: { label: "Changed on Jiji", cls: "bg-blue/10 text-blue" },
+  "up-to-date": { label: "Up to date", cls: "bg-field text-slate" },
   duplicate: { label: "Already in shop", cls: "bg-field text-slate" },
   repeat: { label: "Repeated advert", cls: "bg-field text-slate" },
   service: { label: "Not a product", cls: "bg-field text-slate" },
@@ -38,13 +44,21 @@ const BADGE: Record<string, { label: string; cls: string }> = {
 };
 
 function stateOf(it: Item): keyof typeof BADGE {
+  if (it.status === "update" || it.status === "up-to-date") return it.status;
+  if (it.status === "possible-duplicate" && it.sameProduct && it.update) return Object.keys(it.update.changes).length ? "update" : "up-to-date";
   if (it.status === "unreadable" || it.status === "service" || it.status === "duplicate") return it.status;
   if (it.repeatOf) return "repeat";
   if (!it.category) return "needs-category";
   if (!(Number(it.priceText.replace(/[,\s₦]/g, "")) > 0)) return "needs-price";
   return it.status === "possible-duplicate" ? "possible-duplicate" : "ready";
 }
-const importable = (it: Item) => ["ready", "possible-duplicate"].includes(stateOf(it));
+const importable = (it: Item) => ["ready", "possible-duplicate", "update"].includes(stateOf(it));
+const isUpdate = (it: Item) => stateOf(it) === "update";
+/** at least one of the row's changes is ticked */
+const anyApplied = (it: Item) => {
+  const c = it.update?.changes ?? {};
+  return Boolean((c.price && it.apply.price) || (c.description && it.apply.description) || (c.brand && it.apply.brand) || (c.details?.length && it.apply.details));
+};
 
 /** Details shown under the title, e.g. "48 V · 15 kWh · Lithium". */
 function detailSummary(fields: Record<string, string>, category: string, categories: Category[]): string {
@@ -65,6 +79,7 @@ export function JijiImportClient({ categories, canAddImages }: { categories: Cat
   const [filter, setFilter] = useState<"all" | "import" | "attention" | "skip">("all");
   const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
   const [results, setResults] = useState<BatchResult[] | null>(null);
+  const [updated, setUpdated] = useState<(JijiUpdateResult & { name: string })[]>([]);
   const stop = useRef(false);
 
   const typeOfCategory = (slug: string) => productTypeFor(slug, categories.find((c) => c.slug === slug)?.parent).id;
@@ -105,8 +120,16 @@ export function JijiImportClient({ categories, canAddImages }: { categories: Cat
         const rows = await readJijiListings(urls.slice(i, i + READ_BATCH));
         for (const r of rows) {
           const seen = read.find((x) => x.title && x.title.toLowerCase() === r.title.toLowerCase());
-          const it: Item = { ...r, key: read.length, category: r.fields.category ?? "", priceText: r.price ? String(r.price) : "", include: false, repeatOf: seen?.title };
-          it.include = stateOf(it) === "ready";
+          const it: Item = {
+            ...r,
+            key: read.length,
+            category: r.fields.category ?? "",
+            priceText: r.price ? String(r.price) : "",
+            include: false,
+            repeatOf: r.update ? undefined : seen?.title,
+            apply: { price: true, description: true, brand: true, details: true },
+          };
+          it.include = stateOf(it) === "ready" || stateOf(it) === "update";
           read.push(it);
         }
         setItems([...read]);
@@ -125,7 +148,7 @@ export function JijiImportClient({ categories, canAddImages }: { categories: Cat
         const next = { ...it, ...change(it) };
         const wasOk = importable(it);
         // fixing a row (category / price) ticks it; breaking one unticks it
-        if (importable(next) !== wasOk) next.include = importable(next) && next.status !== "possible-duplicate";
+        if (importable(next) !== wasOk || next.sameProduct !== it.sameProduct) next.include = importable(next) && stateOf(next) !== "possible-duplicate";
         return next;
       }),
     );
@@ -139,19 +162,48 @@ export function JijiImportClient({ categories, canAddImages }: { categories: Cat
   };
 
   /* ---------------- step 2: import ---------------- */
-  const chosen = items.filter((it) => it.include && importable(it));
+  const chosen = items.filter((it) => it.include && importable(it) && (!isUpdate(it) || anyApplied(it)));
+  const toAdd = chosen.filter((it) => !isUpdate(it));
+  const toUpdate = chosen.filter(isUpdate);
   const run = async () => {
     if (!chosen.length) return;
     setProgress({ done: 0, total: chosen.length });
     const all: BatchResult[] = [];
+    const refreshed: (JijiUpdateResult & { name: string })[] = [];
+    let done = 0;
+
+    // refresh products already in the shop
+    const request = (it: Item): JijiUpdateRequest => {
+      const c = it.update!.changes;
+      return {
+        slug: it.update!.slug,
+        url: it.url,
+        price: c.price && it.apply.price ? c.price.to : undefined,
+        description: c.description && it.apply.description ? c.description : undefined,
+        brand: c.brand && it.apply.brand ? c.brand : undefined,
+        details: c.details && it.apply.details ? Object.fromEntries(c.details.map((d) => [d.key, d.value])) : undefined,
+      };
+    };
+    for (let i = 0; i < toUpdate.length; i += 10) {
+      const slice = toUpdate.slice(i, i + 10);
+      try {
+        const res = await applyJijiUpdates(slice.map(request));
+        refreshed.push(...res.map((r) => ({ ...r, name: slice.find((it) => it.update!.slug === r.slug)?.update?.name ?? r.slug })));
+      } catch {
+        refreshed.push(...slice.map((it) => ({ slug: it.update!.slug, name: it.update!.name, ok: false, message: "Connection problem — not updated. Run it again." })));
+      }
+      done += slice.length;
+      setProgress({ done, total: chosen.length });
+    }
+    setUpdated(refreshed);
     const payload = (it: Item) => ({
       line: it.key + 1,
       fields: { ...it.fields, category: it.category, price: it.priceText.replace(/[,\s₦]/g, ""), published: publish ? "on" : "" },
       imageUrls: canAddImages ? it.imageUrls : [],
+      jijiUrl: it.url,
     });
     // possible duplicates were ticked one by one, so the server is told to let those through
-    const groups = [chosen.filter((it) => it.status !== "possible-duplicate"), chosen.filter((it) => it.status === "possible-duplicate")];
-    let done = 0;
+    const groups = [toAdd.filter((it) => it.status !== "possible-duplicate"), toAdd.filter((it) => it.status === "possible-duplicate")];
     for (const [g, group] of groups.entries()) {
       for (let i = 0; i < group.length; i += IMPORT_BATCH) {
         const slice = group.slice(i, i + IMPORT_BATCH);
@@ -172,43 +224,54 @@ export function JijiImportClient({ categories, canAddImages }: { categories: Cat
     const c = { all: items.length, import: 0, attention: 0, skip: 0 };
     for (const it of items) {
       const s = stateOf(it);
-      if (it.include && importable(it)) c.import++;
+      if (chosen.includes(it)) c.import++;
       else if (s === "needs-category" || s === "needs-price" || s === "possible-duplicate") c.attention++;
       else c.skip++;
     }
     return c;
-  }, [items]);
+  }, [items, chosen]);
   const shown = items.filter((it) => {
     if (filter === "all") return true;
     const s = stateOf(it);
-    if (filter === "import") return it.include && importable(it);
-    if (filter === "attention") return !(it.include && importable(it)) && (s === "needs-category" || s === "needs-price" || s === "possible-duplicate");
-    return !(it.include && importable(it)) && !(s === "needs-category" || s === "needs-price" || s === "possible-duplicate");
+    if (filter === "import") return chosen.includes(it);
+    if (filter === "attention") return !chosen.includes(it) && (s === "needs-category" || s === "needs-price" || s === "possible-duplicate");
+    return !chosen.includes(it) && !(s === "needs-category" || s === "needs-price" || s === "possible-duplicate");
   });
 
   /* ---------------- results ---------------- */
   if (results) {
     const ok = results.filter((r) => r.status === "imported");
+    const refreshedOk = updated.filter((r) => r.ok);
     return (
       <div className="space-y-4">
         <div role="status" className="rounded-2xl border border-[#bfe4cd] bg-[#effaf3] p-5">
           <p className="font-heading text-[1.1rem] font-bold text-[#17733b]">
-            {ok.length} product{ok.length === 1 ? "" : "s"} imported from Jiji
+            {[ok.length || !refreshedOk.length ? `${ok.length} product${ok.length === 1 ? "" : "s"} imported` : "", refreshedOk.length ? `${refreshedOk.length} updated` : ""].filter(Boolean).join(" · ")} from Jiji
           </p>
           <p className="text-[0.86rem] text-ink">
             {results.length - ok.length > 0 && `${results.length - ok.length} not imported (see below). `}
-            {publish ? "They're live in the shop." : "They were saved as drafts — open each one, check the details, then switch it live."}
+            {updated.length - refreshedOk.length > 0 && `${updated.length - refreshedOk.length} not updated (see below). `}
+            {ok.length > 0 && (publish ? "New products are live in the shop." : "New products were saved as drafts — open each one, check the details, then switch it live.")}
+            {refreshedOk.length > 0 && " Updated products keep their live/draft status."}
           </p>
           <div className="mt-3 flex flex-wrap gap-2">
             <Link href={publish ? "/admin/products" : "/admin/products?status=draft"} className={buttonClass}>
               View products
             </Link>
-            <button type="button" onClick={() => { setResults(null); setItems([]); }} className={ghostButtonClass}>
+            <button type="button" onClick={() => { setResults(null); setUpdated([]); setItems([]); }} className={ghostButtonClass}>
               Import more
             </button>
           </div>
         </div>
         <ul className="divide-y divide-hair rounded-2xl border border-hair bg-white">
+          {updated.map((r) => (
+            <li key={`u-${r.slug}`} className="px-4 py-2.5 text-[0.86rem]">
+              <Link href={`/admin/products/${r.slug}`} className="font-semibold text-blue hover:underline">
+                {r.name}
+              </Link>
+              <span className={cn("ml-2", r.ok ? "text-[#17733b]" : "text-red-dark")}>{r.message}</span>
+            </li>
+          ))}
           {results.map((r) => (
             <li key={`${r.line}-${r.slug ?? r.name}`} className="px-4 py-2.5 text-[0.86rem]">
               {r.slug ? (
@@ -284,7 +347,7 @@ export function JijiImportClient({ categories, canAddImages }: { categories: Cat
       {items.length > 0 && (
         <section className="rounded-2xl border border-hair bg-white p-3 sm:p-5">
           <h2 className="px-1 font-heading text-[1rem] font-bold text-ink">2. Check and import</h2>
-          <p className="mt-1 px-1 text-[0.82rem] text-slate">Change a category or price if needed. Details like volts, kWh and wattage were read from each title — you can add the rest after importing.</p>
+          <p className="mt-1 px-1 text-[0.82rem] text-slate">New adverts: change a category or price if needed. Adverts already in your shop show what changed on Jiji — untick anything you don&rsquo;t want copied. Prices follow Jiji; details you typed on the site are never overwritten.</p>
           <nav aria-label="Filter adverts" className="mt-3 flex gap-1.5 overflow-x-auto px-1 pb-1">
             {(
               [
@@ -319,7 +382,7 @@ export function JijiImportClient({ categories, canAddImages }: { categories: Cat
                       checked={it.include && canPick}
                       disabled={!canPick}
                       onChange={(e) => update(it.key, () => ({ include: e.target.checked }))}
-                      aria-label={`Import ${it.title || "this advert"}`}
+                      aria-label={`${isUpdate(it) ? "Update" : "Import"} ${it.title || "this advert"}`}
                       className="size-5 accent-[var(--color-blue)]"
                     />
                     {it.imageUrls[0] ? (
@@ -344,7 +407,52 @@ export function JijiImportClient({ categories, canAddImages }: { categories: Cat
                         Open “{it.duplicateOf.name}” ↗
                       </Link>
                     )}
-                    {it.status !== "unreadable" && it.status !== "service" && it.status !== "duplicate" && !it.repeatOf && (
+                    {it.update && (s === "update" || s === "up-to-date") && (
+                      <Link href={`/admin/products/${it.update.slug}`} target="_blank" className="text-[0.76rem] font-semibold text-blue hover:underline">
+                        Open “{it.update.name}” ↗{it.update.published ? "" : " (draft)"}
+                      </Link>
+                    )}
+                    {it.status === "possible-duplicate" && it.update && (
+                      <div className="mt-1.5 flex flex-wrap gap-1.5">
+                        <button
+                          type="button"
+                          aria-pressed={Boolean(it.sameProduct)}
+                          onClick={() => update(it.key, (x) => ({ sameProduct: !x.sameProduct }))}
+                          className={cn("h-8 rounded-full border px-3 text-[0.76rem] font-semibold", it.sameProduct ? "border-blue bg-blue text-white" : "border-hair bg-white text-ink hover:border-blue")}
+                        >
+                          {it.sameProduct ? "✓ Same product — updating it" : "It’s the same product — update it"}
+                        </button>
+                      </div>
+                    )}
+                    {s === "update" && it.update && (
+                      <ul className="mt-2 space-y-1.5 rounded-xl bg-field/60 p-2.5 text-[0.8rem] text-ink">
+                        {it.update.changes.price && (
+                          <ChangeLine checked={it.apply.price} onChange={(v) => update(it.key, (x) => ({ apply: { ...x.apply, price: v } }))}>
+                            Price: <s className="text-slate">{formatNaira(it.update.changes.price.from)}</s> → <strong>{formatNaira(it.update.changes.price.to)}</strong>
+                          </ChangeLine>
+                        )}
+                        {it.update.changes.description && (
+                          <ChangeLine checked={it.apply.description} onChange={(v) => update(it.key, (x) => ({ apply: { ...x.apply, description: v } }))}>
+                            New description from Jiji
+                            <details className="mt-0.5">
+                              <summary className="cursor-pointer text-[0.74rem] font-semibold text-blue">Show it</summary>
+                              <p className="mt-1 whitespace-pre-line text-[0.76rem] text-slate">{it.update.changes.description}</p>
+                            </details>
+                          </ChangeLine>
+                        )}
+                        {it.update.changes.brand && (
+                          <ChangeLine checked={it.apply.brand} onChange={(v) => update(it.key, (x) => ({ apply: { ...x.apply, brand: v } }))}>
+                            Brand: <strong>{it.update.changes.brand}</strong>
+                          </ChangeLine>
+                        )}
+                        {it.update.changes.details && (
+                          <ChangeLine checked={it.apply.details} onChange={(v) => update(it.key, (x) => ({ apply: { ...x.apply, details: v } }))}>
+                            Add details: {it.update.changes.details.map((d) => `${d.label} ${d.value}`).join(" · ")}
+                          </ChangeLine>
+                        )}
+                      </ul>
+                    )}
+                    {s !== "update" && s !== "up-to-date" && it.status !== "unreadable" && it.status !== "service" && it.status !== "duplicate" && !it.repeatOf && (
                       <div className="mt-2 grid grid-cols-[minmax(0,1fr)_minmax(0,0.8fr)] gap-2">
                         <label className="block min-w-0">
                           <span className="sr-only">Category</span>
@@ -377,7 +485,7 @@ export function JijiImportClient({ categories, canAddImages }: { categories: Cat
                         </label>
                       </div>
                     )}
-                    {it.priceText && Number(it.priceText.replace(/[,\s₦]/g, "")) > 0 && it.status !== "duplicate" && (
+                    {s !== "update" && s !== "up-to-date" && it.priceText && Number(it.priceText.replace(/[,\s₦]/g, "")) > 0 && it.status !== "duplicate" && (
                       <p className="mt-1 text-[0.74rem] text-slate">
                         {formatNaira(Number(it.priceText.replace(/[,\s₦]/g, "")))} · {it.imageUrls.length} photo{it.imageUrls.length === 1 ? "" : "s"}
                         {it.typeId === null && it.category ? ` · ${PRODUCT_TYPES[typeOfCategory(it.category)]?.label ?? ""}` : ""}
@@ -393,7 +501,7 @@ export function JijiImportClient({ categories, canAddImages }: { categories: Cat
             {progress ? (
               <div role="status" aria-live="polite">
                 <p className="text-[0.86rem] font-semibold text-ink">
-                  Importing… {progress.done} of {progress.total}
+                  Saving… {progress.done} of {progress.total}
                 </p>
                 <div className="mt-2 h-2 overflow-hidden rounded-full bg-field">
                   <div className="h-full rounded-full bg-blue transition-all" style={{ width: `${Math.round((progress.done / progress.total) * 100)}%` }} />
@@ -403,10 +511,11 @@ export function JijiImportClient({ categories, canAddImages }: { categories: Cat
             ) : (
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <p className="text-[0.84rem] text-ink">
-                  <strong>{chosen.length}</strong> of {items.length} ticked{publish ? " · will go live" : " · saved as drafts"}
+                  <strong>{chosen.length}</strong> of {items.length} ticked
+                  {toAdd.length > 0 && (publish ? " · new ones go live" : " · new ones saved as drafts")}
                 </p>
                 <button type="button" disabled={!chosen.length || Boolean(busy)} onClick={run} className={cn(buttonClass, "h-11 w-full sm:w-auto")}>
-                  Import {chosen.length} product{chosen.length === 1 ? "" : "s"}
+                  {[toAdd.length ? `Import ${toAdd.length} new` : "", toUpdate.length ? `Update ${toUpdate.length}` : ""].filter(Boolean).join(" · ") || "Import"}
                 </button>
               </div>
             )}
@@ -414,5 +523,16 @@ export function JijiImportClient({ categories, canAddImages }: { categories: Cat
         </section>
       )}
     </div>
+  );
+}
+
+function ChangeLine({ checked, onChange, children }: { checked: boolean; onChange: (v: boolean) => void; children: React.ReactNode }) {
+  return (
+    <li>
+      <label className="flex cursor-pointer items-start gap-2">
+        <input type="checkbox" checked={checked} onChange={(e) => onChange(e.target.checked)} className="mt-0.5 size-4 shrink-0 accent-[var(--color-blue)]" />
+        <span className="min-w-0">{children}</span>
+      </label>
+    </li>
   );
 }
